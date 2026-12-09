@@ -1,0 +1,503 @@
+-- 발급 계정: STUDENT17. 다른 계정에서는 실행을 중단합니다.
+WHENEVER SQLERROR EXIT SQL.SQLCODE ROLLBACK
+BEGIN
+  IF USER <> 'STUDENT17' OR SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') <> 'STUDENT17' THEN
+    RAISE_APPLICATION_ERROR(-20030, '발급 계정 STUDENT17으로 접속하고 CURRENT_SCHEMA도 동일하게 사용하세요.');
+  END IF;
+END;
+/
+-- 지하철 혼잡도 예측 · 전체 실행 프로시저 (/creative 연동)
+ALTER SESSION SET NLS_NUMERIC_CHARACTERS = '.,'
+/
+CREATE OR REPLACE PROCEDURE STUDENT17.OML_CREATIVE_RUN(
+      p_action IN VARCHAR2
+     , p_mode IN VARCHAR2
+     , p_result OUT SYS_REFCURSOR
+     , p_sql OUT CLOB
+) AUTHID CURRENT_USER AS
+  v_model VARCHAR2(261);
+  v_model_name VARCHAR2(30);
+  v_exists NUMBER;
+  v_train NUMBER;
+  v_classes NUMBER;
+
+  -- [OML-PREPARE-RAW] 원본 DATA → 실제 숫자값 저장
+  PROCEDURE prepare_raw_data IS
+  BEGIN
+    DELETE FROM STUDENT17.OML_CREATIVE_PREPARED
+     WHERE PREP_MODE = 'RAW'
+       AND SOURCE_KIND IN ('TRAIN', 'TEST')
+    ;
+    INSERT INTO STUDENT17.OML_CREATIVE_PREPARED
+    (
+      PREP_MODE
+     , SOURCE_KIND
+     , CASE_ID
+     , TIME_SLOT_SCORE
+     , TRANSFER_COUNT
+     , BOARDING_RATIO
+     , LABEL
+     , USE_YN
+     , FIT_YN
+     , EXCLUDE_REASON
+    )
+    SELECT 'RAW'
+         , SPLIT
+         , CASE_ID
+         , TO_NUMBER(TIME_SLOT_SCORE DEFAULT NULL ON CONVERSION ERROR)
+         , TO_NUMBER(TRANSFER_COUNT DEFAULT NULL ON CONVERSION ERROR)
+         , TO_NUMBER(BOARDING_RATIO DEFAULT NULL ON CONVERSION ERROR)
+         , UPPER(TRIM(LABEL))
+         , USE_YN
+         , CASE WHEN SPLIT = 'TRAIN' AND USE_YN = 'Y' AND UPPER(TRIM(LABEL)) IN ('VERY_LOW', 'LOW', 'NORMAL', 'HIGH', 'VERY_HIGH')
+              THEN 'Y' ELSE 'N' END
+         , CASE WHEN USE_YN = 'N' THEN '원본 USE_YN=N'
+              WHEN SPLIT = 'TEST' THEN '고정 TEST: 학습 제외'
+              WHEN UPPER(TRIM(LABEL)) IS NULL OR UPPER(TRIM(LABEL)) NOT IN ('VERY_LOW', 'LOW', 'NORMAL', 'HIGH', 'VERY_HIGH') THEN '학습 정답 확인 필요'
+         END
+      FROM STUDENT17.OML_CREATIVE_DATA
+    ;
+  END;
+
+  -- [OML-PREPARE-CLEAN] 원본 DATA → 유효 범위 검증 후 숫자값 저장
+  PROCEDURE prepare_clean_data IS
+  BEGIN
+    DELETE FROM STUDENT17.OML_CREATIVE_PREPARED
+     WHERE PREP_MODE = 'CLEAN'
+       AND SOURCE_KIND IN ('TRAIN', 'TEST')
+    ;
+    INSERT INTO STUDENT17.OML_CREATIVE_PREPARED
+    (
+      PREP_MODE
+     , SOURCE_KIND
+     , CASE_ID
+     , TIME_SLOT_SCORE
+     , TRANSFER_COUNT
+     , BOARDING_RATIO
+     , LABEL
+     , USE_YN
+     , FIT_YN
+     , EXCLUDE_REASON
+    )
+    SELECT 'CLEAN'
+         , SPLIT
+         , CASE_ID
+         , CASE WHEN TO_NUMBER(TIME_SLOT_SCORE DEFAULT NULL ON CONVERSION ERROR) BETWEEN 0 AND 100
+              THEN TO_NUMBER(TIME_SLOT_SCORE DEFAULT NULL ON CONVERSION ERROR) END
+         , CASE WHEN TO_NUMBER(TRANSFER_COUNT DEFAULT NULL ON CONVERSION ERROR) BETWEEN 0 AND 100
+              THEN TO_NUMBER(TRANSFER_COUNT DEFAULT NULL ON CONVERSION ERROR) END
+         , CASE WHEN TO_NUMBER(BOARDING_RATIO DEFAULT NULL ON CONVERSION ERROR) BETWEEN 0 AND 250
+              THEN TO_NUMBER(BOARDING_RATIO DEFAULT NULL ON CONVERSION ERROR) END
+         , UPPER(TRIM(LABEL))
+         , USE_YN
+         , CASE WHEN SPLIT = 'TRAIN' AND USE_YN = 'Y' AND UPPER(TRIM(LABEL)) IN ('VERY_LOW', 'LOW', 'NORMAL', 'HIGH', 'VERY_HIGH')
+                   AND TO_NUMBER(TIME_SLOT_SCORE DEFAULT NULL ON CONVERSION ERROR) BETWEEN 0 AND 100
+                   AND TO_NUMBER(TRANSFER_COUNT DEFAULT NULL ON CONVERSION ERROR) BETWEEN 0 AND 100
+                   AND TO_NUMBER(BOARDING_RATIO DEFAULT NULL ON CONVERSION ERROR) BETWEEN 0 AND 250
+              THEN 'Y' ELSE 'N' END
+         , CASE WHEN USE_YN = 'N' THEN '원본 USE_YN=N'
+              WHEN SPLIT = 'TEST' THEN '고정 TEST: 학습 제외'
+              WHEN UPPER(TRIM(LABEL)) IS NULL OR UPPER(TRIM(LABEL)) NOT IN ('VERY_LOW', 'LOW', 'NORMAL', 'HIGH', 'VERY_HIGH') THEN '학습 정답 확인 필요'
+              WHEN TO_NUMBER(TIME_SLOT_SCORE DEFAULT NULL ON CONVERSION ERROR) IS NULL OR TO_NUMBER(TIME_SLOT_SCORE DEFAULT NULL ON CONVERSION ERROR) NOT BETWEEN 0 AND 100
+                OR TO_NUMBER(TRANSFER_COUNT DEFAULT NULL ON CONVERSION ERROR) IS NULL OR TO_NUMBER(TRANSFER_COUNT DEFAULT NULL ON CONVERSION ERROR) NOT BETWEEN 0 AND 100
+                OR TO_NUMBER(BOARDING_RATIO DEFAULT NULL ON CONVERSION ERROR) IS NULL OR TO_NUMBER(BOARDING_RATIO DEFAULT NULL ON CONVERSION ERROR) NOT BETWEEN 0 AND 250 THEN '설명변수 결측·변환 실패·허용 범위 밖'
+         END
+      FROM STUDENT17.OML_CREATIVE_DATA
+    ;
+  END;
+
+  -- [OML-PREPARE-PREDICT-RAW] 예측 원본 → 실제 숫자값 저장
+  PROCEDURE prepare_raw_prediction IS
+  BEGIN
+    DELETE FROM STUDENT17.OML_CREATIVE_PREPARED
+     WHERE PREP_MODE = 'RAW'
+       AND SOURCE_KIND = 'PREDICT'
+    ;
+    INSERT INTO STUDENT17.OML_CREATIVE_PREPARED
+    (
+      PREP_MODE
+     , SOURCE_KIND
+     , CASE_ID
+     , TIME_SLOT_SCORE
+     , TRANSFER_COUNT
+     , BOARDING_RATIO
+     , LABEL
+     , USE_YN
+     , FIT_YN
+     , EXCLUDE_REASON
+    )
+    SELECT 'RAW'
+         , 'PREDICT'
+         , CASE_ID
+         , TO_NUMBER(TIME_SLOT_SCORE DEFAULT NULL ON CONVERSION ERROR)
+         , TO_NUMBER(TRANSFER_COUNT DEFAULT NULL ON CONVERSION ERROR)
+         , TO_NUMBER(BOARDING_RATIO DEFAULT NULL ON CONVERSION ERROR)
+         , NULL
+         , 'Y'
+         , 'N'
+         , '예측 입력: 학습 제외'
+      FROM STUDENT17.OML_CREATIVE_PREDICT
+    ;
+  END;
+
+  -- [OML-PREPARE-PREDICT-CLEAN] 예측 원본 → 유효 범위 검증 후 숫자값 저장
+  PROCEDURE prepare_clean_prediction IS
+  BEGIN
+    DELETE FROM STUDENT17.OML_CREATIVE_PREPARED
+     WHERE PREP_MODE = 'CLEAN'
+       AND SOURCE_KIND = 'PREDICT'
+    ;
+    INSERT INTO STUDENT17.OML_CREATIVE_PREPARED
+    (
+      PREP_MODE
+     , SOURCE_KIND
+     , CASE_ID
+     , TIME_SLOT_SCORE
+     , TRANSFER_COUNT
+     , BOARDING_RATIO
+     , LABEL
+     , USE_YN
+     , FIT_YN
+     , EXCLUDE_REASON
+    )
+    SELECT 'CLEAN'
+         , 'PREDICT'
+         , CASE_ID
+         , CASE WHEN TO_NUMBER(TIME_SLOT_SCORE DEFAULT NULL ON CONVERSION ERROR) BETWEEN 0 AND 100
+              THEN TO_NUMBER(TIME_SLOT_SCORE DEFAULT NULL ON CONVERSION ERROR) END
+         , CASE WHEN TO_NUMBER(TRANSFER_COUNT DEFAULT NULL ON CONVERSION ERROR) BETWEEN 0 AND 100
+              THEN TO_NUMBER(TRANSFER_COUNT DEFAULT NULL ON CONVERSION ERROR) END
+         , CASE WHEN TO_NUMBER(BOARDING_RATIO DEFAULT NULL ON CONVERSION ERROR) BETWEEN 0 AND 250
+              THEN TO_NUMBER(BOARDING_RATIO DEFAULT NULL ON CONVERSION ERROR) END
+         , NULL
+         , 'Y'
+         , 'N'
+         , '예측 입력: 학습 제외'
+      FROM STUDENT17.OML_CREATIVE_PREDICT
+    ;
+  END;
+
+  PROCEDURE validate_source IS
+  BEGIN
+    SELECT COUNT(CASE WHEN SPLIT = 'TRAIN' THEN 1 END)
+         , COUNT(DISTINCT CASE WHEN SPLIT = 'TRAIN' THEN UPPER(TRIM(LABEL)) END)
+      INTO v_train
+         , v_classes
+      FROM STUDENT17.OML_CREATIVE_DATA
+     WHERE USE_YN = 'Y'
+       AND SPLIT IN ('TRAIN', 'TEST')
+       AND UPPER(TRIM(LABEL)) IN ('VERY_LOW', 'LOW', 'NORMAL', 'HIGH', 'VERY_HIGH')
+    ;
+    IF v_train < 4 OR v_classes < 2 THEN
+      RAISE_APPLICATION_ERROR(-20006, '원본 Y/TRAIN에 4행 이상과 두 종류 이상의 유효한 정답이 필요합니다.');
+    END IF;
+  END;
+
+  PROCEDURE validate_prepared IS
+  BEGIN
+    SELECT COUNT(*)
+         , COUNT(DISTINCT LABEL)
+      INTO v_train
+         , v_classes
+      FROM STUDENT17.OML_CREATIVE_PREPARED
+     WHERE PREP_MODE = p_mode
+       AND SOURCE_KIND = 'TRAIN'
+       AND USE_YN = 'Y'
+       AND FIT_YN = 'Y'
+       AND LABEL IN ('VERY_LOW', 'LOW', 'NORMAL', 'HIGH', 'VERY_HIGH')
+    ;
+    IF v_train < 4 OR v_classes < 2 THEN
+      RAISE_APPLICATION_ERROR(-20022, '전처리 저장 후 FIT_YN=Y 학습 행을 확인하세요. 4행 이상·두 정답 종류가 필요합니다.');
+    END IF;
+  END;
+
+  PROCEDURE create_raw_model IS
+    v_settings DBMS_DATA_MINING.SETTING_LIST;
+  BEGIN
+    v_settings('ALGO_NAME') := 'ALGO_DECISION_TREE';
+    v_settings('PREP_AUTO') := 'ON';
+    v_settings('TREE_TERM_MAX_DEPTH') := '6';
+    DBMS_DATA_MINING.CREATE_MODEL2(
+          model_name => 'STUDENT17.OML_CREATIVE_RAW_MODEL'
+         , mining_function => 'CLASSIFICATION'
+         , data_query => p_sql
+         , set_list => v_settings
+         , case_id_column_name => 'CASE_ID'
+         , target_column_name => 'LABEL'
+    );
+  END;
+
+  PROCEDURE drop_raw_model IS
+  BEGIN
+    DBMS_DATA_MINING.DROP_MODEL('STUDENT17.OML_CREATIVE_RAW_MODEL');
+  END;
+
+  PROCEDURE create_clean_model IS
+    v_settings DBMS_DATA_MINING.SETTING_LIST;
+  BEGIN
+    v_settings('ALGO_NAME') := 'ALGO_DECISION_TREE';
+    v_settings('PREP_AUTO') := 'ON';
+    v_settings('TREE_TERM_MAX_DEPTH') := '6';
+    DBMS_DATA_MINING.CREATE_MODEL2(
+          model_name => 'STUDENT17.OML_CREATIVE_CLEAN_MODEL'
+         , mining_function => 'CLASSIFICATION'
+         , data_query => p_sql
+         , set_list => v_settings
+         , case_id_column_name => 'CASE_ID'
+         , target_column_name => 'LABEL'
+    );
+  END;
+
+  PROCEDURE drop_clean_model IS
+  BEGIN
+    DBMS_DATA_MINING.DROP_MODEL('STUDENT17.OML_CREATIVE_CLEAN_MODEL');
+  END;
+
+BEGIN
+  IF USER <> 'STUDENT17' OR SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') <> 'STUDENT17' THEN
+    RAISE_APPLICATION_ERROR(-20030, '발급 계정 STUDENT17으로 접속하고 CURRENT_SCHEMA도 동일하게 사용하세요.');
+  END IF;
+  IF p_mode IS NULL OR p_mode NOT IN ('RAW', 'CLEAN') THEN
+    RAISE_APPLICATION_ERROR(-20001, 'p_mode는 RAW 또는 CLEAN입니다.');
+  END IF;
+  v_model := CASE p_mode WHEN 'RAW' THEN 'STUDENT17.OML_CREATIVE_RAW_MODEL' ELSE 'STUDENT17.OML_CREATIVE_CLEAN_MODEL' END;
+  v_model_name := SUBSTR(v_model, INSTR(v_model, '.') + 1);
+
+  IF p_action = 'PREPARE' THEN
+    SAVEPOINT oml_prepare_rows;
+    BEGIN
+      IF p_mode = 'RAW' THEN prepare_raw_data; ELSE prepare_clean_data; END IF;
+    EXCEPTION
+      WHEN OTHERS THEN
+        ROLLBACK TO oml_prepare_rows;
+        RAISE;
+    END;
+    COMMIT;
+    p_sql := '
+SELECT PREP_MODE
+     , SOURCE_KIND
+     , CASE_ID
+     , TIME_SLOT_SCORE
+     , TRANSFER_COUNT
+     , BOARDING_RATIO
+     , LABEL
+     , USE_YN
+     , FIT_YN
+     , EXCLUDE_REASON
+     , PREPARED_AT
+  FROM STUDENT17.OML_CREATIVE_PREPARED
+ WHERE PREP_MODE = :selected_mode
+   AND SOURCE_KIND IN (''TRAIN'', ''TEST'')
+ ORDER BY SOURCE_KIND
+     , CASE_ID
+';
+    OPEN p_result FOR p_sql USING p_mode;
+    RETURN;
+  END IF;
+
+  IF p_action = 'VALIDATE' THEN
+    validate_source;
+    p_sql := 'SELECT ''VALIDATED'' STATUS FROM DUAL';
+    OPEN p_result FOR p_sql;
+    RETURN;
+  END IF;
+
+  SELECT COUNT(*)
+    INTO v_exists
+    FROM USER_MINING_MODELS
+   WHERE MODEL_NAME = v_model_name
+  ;
+  IF p_action = 'INIT' AND v_exists > 0 THEN
+    RAISE_APPLICATION_ERROR(-20020, '이미 모델이 있습니다. 전체 재학습 또는 삭제를 선택하세요.');
+  END IF;
+  IF p_action IN ('RETRAIN', 'ADD_TRAIN', 'DELETE', 'EVALUATE', 'PREDICT') AND v_exists = 0 THEN
+    RAISE_APPLICATION_ERROR(-20021, '모델이 없습니다. 전처리 저장 후 최초 학습을 실행하세요.');
+  END IF;
+  IF p_action = 'DELETE' THEN
+    IF p_mode = 'RAW' THEN
+      p_sql := 'BEGIN DBMS_DATA_MINING.DROP_MODEL(''STUDENT17.OML_CREATIVE_RAW_MODEL''); END;';
+      drop_raw_model;
+    ELSE
+      p_sql := 'BEGIN DBMS_DATA_MINING.DROP_MODEL(''STUDENT17.OML_CREATIVE_CLEAN_MODEL''); END;';
+      drop_clean_model;
+    END IF;
+    OPEN p_result FOR
+      SELECT v_model MODEL_NAME
+           , p_mode VARIANT
+           , 'DELETED' STATUS
+        FROM DUAL
+      ;
+    RETURN;
+  END IF;
+
+  IF p_action IN ('TRAIN', 'INIT', 'RETRAIN', 'ADD_TRAIN') THEN
+    IF p_mode = 'RAW' THEN
+      p_sql := q'~
+SELECT CASE_ID
+     , TIME_SLOT_SCORE
+     , TRANSFER_COUNT
+     , BOARDING_RATIO
+     , LABEL
+  FROM STUDENT17.OML_CREATIVE_PREPARED
+ WHERE PREP_MODE = 'RAW'
+   AND SOURCE_KIND = 'TRAIN'
+   AND FIT_YN = 'Y'
+~';
+    ELSE
+      p_sql := q'~
+SELECT CASE_ID
+     , TIME_SLOT_SCORE
+     , TRANSFER_COUNT
+     , BOARDING_RATIO
+     , LABEL
+  FROM STUDENT17.OML_CREATIVE_PREPARED
+ WHERE PREP_MODE = 'CLEAN'
+   AND SOURCE_KIND = 'TRAIN'
+   AND FIT_YN = 'Y'
+~';
+    END IF;
+  ELSIF p_action = 'EVALUATE' THEN
+    IF p_mode = 'RAW' THEN
+      p_sql := q'~
+SELECT 'RAW' VARIANT
+     , ACTUAL
+     , PREDICTED
+     , COUNT(*) N
+  FROM
+     (
+      SELECT d.LABEL ACTUAL
+           , PREDICTION(STUDENT17.OML_CREATIVE_RAW_MODEL USING d.*) PREDICTED
+        FROM
+           (
+            SELECT CASE_ID
+                 , TIME_SLOT_SCORE
+                 , TRANSFER_COUNT
+                 , BOARDING_RATIO
+                 , LABEL
+              FROM STUDENT17.OML_CREATIVE_PREPARED
+             WHERE PREP_MODE = 'RAW'
+               AND SOURCE_KIND = 'TEST'
+               AND USE_YN = 'Y'
+               AND LABEL IN ('VERY_LOW', 'LOW', 'NORMAL', 'HIGH', 'VERY_HIGH')
+           ) d
+     )
+ GROUP BY ACTUAL
+     , PREDICTED
+~';
+    ELSE
+      p_sql := q'~
+SELECT 'CLEAN' VARIANT
+     , ACTUAL
+     , PREDICTED
+     , COUNT(*) N
+  FROM
+     (
+      SELECT d.LABEL ACTUAL
+           , PREDICTION(STUDENT17.OML_CREATIVE_CLEAN_MODEL USING d.*) PREDICTED
+        FROM
+           (
+            SELECT CASE_ID
+                 , TIME_SLOT_SCORE
+                 , TRANSFER_COUNT
+                 , BOARDING_RATIO
+                 , LABEL
+              FROM STUDENT17.OML_CREATIVE_PREPARED
+             WHERE PREP_MODE = 'CLEAN'
+               AND SOURCE_KIND = 'TEST'
+               AND USE_YN = 'Y'
+               AND LABEL IN ('VERY_LOW', 'LOW', 'NORMAL', 'HIGH', 'VERY_HIGH')
+           ) d
+     )
+ GROUP BY ACTUAL
+     , PREDICTED
+~';
+    END IF;
+  ELSIF p_action = 'PREDICT' THEN
+    IF p_mode = 'RAW' THEN
+      p_sql := q'~
+SELECT d.CASE_ID
+     , PREDICTION(STUDENT17.OML_CREATIVE_RAW_MODEL USING d.*) PREDICTED
+     , PREDICTION_PROBABILITY(STUDENT17.OML_CREATIVE_RAW_MODEL USING d.*) PROBABILITY
+  FROM
+     (
+      SELECT CASE_ID
+           , TIME_SLOT_SCORE
+           , TRANSFER_COUNT
+           , BOARDING_RATIO
+        FROM STUDENT17.OML_CREATIVE_PREPARED
+       WHERE PREP_MODE = 'RAW'
+         AND SOURCE_KIND = 'PREDICT'
+     ) d
+ ORDER BY d.CASE_ID
+~';
+    ELSE
+      p_sql := q'~
+SELECT d.CASE_ID
+     , PREDICTION(STUDENT17.OML_CREATIVE_CLEAN_MODEL USING d.*) PREDICTED
+     , PREDICTION_PROBABILITY(STUDENT17.OML_CREATIVE_CLEAN_MODEL USING d.*) PROBABILITY
+  FROM
+     (
+      SELECT CASE_ID
+           , TIME_SLOT_SCORE
+           , TRANSFER_COUNT
+           , BOARDING_RATIO
+        FROM STUDENT17.OML_CREATIVE_PREPARED
+       WHERE PREP_MODE = 'CLEAN'
+         AND SOURCE_KIND = 'PREDICT'
+     ) d
+ ORDER BY d.CASE_ID
+~';
+    END IF;
+  ELSE
+    RAISE_APPLICATION_ERROR(-20001, 'p_action: PREPARE/INIT/RETRAIN/ADD_TRAIN/DELETE/VALIDATE/EVALUATE/PREDICT, p_mode: RAW/CLEAN');
+  END IF;
+
+  IF p_action IN ('TRAIN', 'INIT', 'RETRAIN', 'ADD_TRAIN') THEN
+    validate_source;
+    validate_prepared;
+    IF p_action = 'INIT' THEN
+      IF p_mode = 'RAW' THEN create_raw_model; ELSE create_clean_model; END IF;
+    ELSIF p_action = 'RETRAIN' THEN
+      IF p_mode = 'RAW' THEN
+        drop_raw_model;
+        create_raw_model;
+      ELSE
+        drop_clean_model;
+        create_clean_model;
+      END IF;
+    ELSIF p_action = 'ADD_TRAIN' THEN
+      IF p_mode = 'RAW' THEN
+        drop_raw_model;
+        create_raw_model;
+      ELSE
+        drop_clean_model;
+        create_clean_model;
+      END IF;
+    ELSE
+      IF v_exists > 0 THEN
+        IF p_mode = 'RAW' THEN drop_raw_model; ELSE drop_clean_model; END IF;
+      END IF;
+      IF p_mode = 'RAW' THEN create_raw_model; ELSE create_clean_model; END IF;
+    END IF;
+    OPEN p_result FOR
+      SELECT v_model MODEL_NAME
+           , p_mode VARIANT
+           , 'CREATED' STATUS
+        FROM DUAL
+      ;
+  ELSIF p_action = 'PREDICT' THEN
+    SAVEPOINT oml_predict_rows;
+    BEGIN
+      IF p_mode = 'RAW' THEN prepare_raw_prediction; ELSE prepare_clean_prediction; END IF;
+      OPEN p_result FOR p_sql;
+    EXCEPTION
+      WHEN OTHERS THEN
+        ROLLBACK TO oml_predict_rows;
+        RAISE;
+    END;
+    COMMIT;
+  ELSE
+    OPEN p_result FOR p_sql;
+  END IF;
+END;
+/
